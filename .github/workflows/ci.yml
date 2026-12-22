@@ -1,0 +1,96 @@
+name: build
+
+# Builds the Windows Vulkan layer (ghostframe_layer.dll): fetches the upstream ghostframe at a pinned
+# commit, applies the patches from ./patches, builds on a GitHub Windows runner and publishes the DLL
+# as an artifact and as a pre-release (so it can be downloaded without logging in).
+# Also tests on Linux with a software GPU, including the default log file.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/Lyamon4/ghostframe
+  UPSTREAM_SHA: 2d04c0fddf1af00a2cd9810dc62c7ccdbbb150a9
+
+jobs:
+  layer-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch upstream at the pinned commit and apply our patches
+        run: |
+          git clone "$UPSTREAM" upstream
+          cd upstream
+          git checkout "$UPSTREAM_SHA"
+          for p in ../patches/*.patch; do git apply --whitespace=nowarn "$p"; done
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+      - name: Build the Vulkan layer (release)
+        working-directory: upstream
+        run: cargo build --release -p ghostframe-layer
+      - name: Collect files and checksum
+        run: |
+          mkdir out
+          cp upstream/target/release/ghostframe_layer.dll out/
+          cp upstream/LICENSE out/LICENSE-upstream.txt
+          cp LICENSE out/LICENSE-fork.txt
+          cd out
+          sha256sum ghostframe_layer.dll | tee ghostframe_layer.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hoi4fg-layer-windows-x64
+          path: out/*
+      - name: Publish a pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: HOI4FG layer build ${{ github.run_number }}
+          prerelease: true
+          body: |
+            ghostframe_layer.dll built from Lyamon4/ghostframe at ${{ env.UPSTREAM_SHA }} with the patches from this repository.
+            SHA-256 is in ghostframe_layer.sha256.
+          files: |
+            out/ghostframe_layer.dll
+            out/ghostframe_layer.sha256
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch upstream at the pinned commit and apply our patches
+        run: |
+          git clone "$UPSTREAM" upstream
+          cd upstream
+          git checkout "$UPSTREAM_SHA"
+          for p in ../patches/*.patch; do git apply --whitespace=nowarn "$p"; done
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+      - name: Software Vulkan and a virtual display
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers xvfb libxkbcommon-x11-0 libx11-xcb1
+      - name: Build
+        working-directory: upstream
+        run: cargo build --release --workspace
+      - name: Tests
+        working-directory: upstream
+        run: cargo test --release --workspace -- --nocapture
+      - name: A game through the layer, default log file, no environment variables
+        working-directory: upstream
+        run: |
+          export XDG_DATA_HOME=$PWD/xdg
+          mkdir -p "$XDG_DATA_HOME/ghostframe"
+          echo "ghostframe=on" > "$XDG_DATA_HOME/ghostframe/games.cfg"
+          target/release/ghostframe install
+          xvfb-run -a target/release/ghostframe test-game --size 640x360 --fps 10 --frames 40
+          cat "$XDG_DATA_HOME/ghostframe/ghostframe.log"
+          grep -q "frame generation on:" "$XDG_DATA_HOME/ghostframe/ghostframe.log"
