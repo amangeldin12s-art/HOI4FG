@@ -1,0 +1,108 @@
+diff --git a/layer/src/lib.rs b/layer/src/lib.rs
+index 7dcd667..7ac22d2 100644
+--- a/layer/src/lib.rs
++++ b/layer/src/lib.rs
+@@ -130,6 +130,29 @@ fn device_data(k: usize) -> Option<Arc<DeviceData>> {
+     DEVICES.lock().unwrap().as_ref()?.get(&k).cloned()
+ }
+ 
++/// Default log file: `ghostframe.log` in the data folder, but only for programs
++/// that have an entry in `games.cfg` (games switched on or off by the user).
++/// The layer sits in every Vulkan program, so everything else stays silent.
++fn default_log_path() -> Option<&'static std::path::PathBuf> {
++    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
++    PATH.get_or_init(|| {
++        let dir = session::data_dir()?;
++        let cfg = std::fs::read_to_string(dir.join("games.cfg")).ok()?;
++        let exe = session::exe_name();
++        let listed = cfg.lines().any(|l| l.rsplit_once('=').is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case(&exe)));
++        if !listed {
++            return None;
++        }
++        let path = dir.join("ghostframe.log");
++        // Keep the file small: start over when it grows beyond 1 MB.
++        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
++            let _ = std::fs::remove_file(&path);
++        }
++        Some(path)
++    })
++    .as_ref()
++}
++
+ pub fn log(msg: &str) {
+     use std::io::Write;
+     match std::env::var_os("GHOSTFRAME_LOG") {
+@@ -141,7 +164,14 @@ pub fn log(msg: &str) {
+         // The layer sits in every Vulkan program; only talk on the console
+         // when asked to run (`ghostframe run`, ENABLE_GHOSTFRAME=1).
+         _ if std::env::var("ENABLE_GHOSTFRAME").is_ok_and(|v| v == "1") => eprintln!("ghostframe: {msg}"),
+-        _ => {}
++        _ => {
++            if let Some(path) = default_log_path() {
++                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
++                    let _ = writeln!(f, "[{secs}] pid {} {}: {msg}", std::process::id(), session::exe_name());
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -336,7 +366,21 @@ unsafe extern "system" fn create_swapchain(
+     };
+     let inst = instance_data(key(d.physical));
+     let mut info = *ci;
++    log(&format!(
++        "swapchain requested: format {:?}, {}x{}, present mode {:?}, min images {}, usage {:?}, pNext {}",
++        info.image_format,
++        info.image_extent.width,
++        info.image_extent.height,
++        info.present_mode,
++        info.min_image_count,
++        info.image_usage,
++        if info.p_next.is_null() { "none" } else { "set" }
++    ));
++    let mut why = String::new();
+     let mut supported = supported_format(info.image_format) && std::env::var("GHOSTFRAME_MODE").map_or(true, |m| m != "off");
++    if !supported {
++        why = "format not supported (or GHOSTFRAME_MODE=off)".to_string();
++    }
+     if supported {
+         let mut caps = vk::SurfaceCapabilitiesKHR::default();
+         let ok = inst.is_some_and(|i| {
+@@ -352,6 +396,7 @@ unsafe extern "system" fn create_swapchain(
+             }
+         } else {
+             supported = false;
++            why = format!("surface query failed or transfer usage not allowed (surface usage flags {:?})", caps.supported_usage_flags);
+         }
+     }
+     let r = (d.swap.create_swapchain_khr)(device, &info, alloc, out);
+@@ -361,7 +406,7 @@ unsafe extern "system" fn create_swapchain(
+     }
+     if r == vk::Result::SUCCESS {
+         if !supported {
+-            log(&format!("swapchain format {:?} not supported, passing through", info.image_format));
++            log(&format!("swapchain not used, passing through: {why}"));
+         }
+         SWAPCHAINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+             (*out).as_raw(),
+@@ -389,6 +434,18 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
+         return pass(&d);
+     }
+     let sc_handle = *(*info).p_swapchains;
++    {
++        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            let mut types = Vec::new();
++            let mut p = (*info).p_next as *const vk::BaseInStructure<'_>;
++            while !p.is_null() && types.len() < 16 {
++                types.push(format!("{:?}", (*p).s_type));
++                p = (*p).p_next;
++            }
++            log(&format!("first present: pNext chain [{}]", types.join(", ")));
++        }
++    }
+     let family = d.queues.lock().unwrap().get(&queue.as_raw()).copied();
+     let mut sw = SWAPCHAINS.lock().unwrap();
+     let Some(sc) = sw.as_mut().and_then(|m| m.get_mut(&sc_handle.as_raw())) else {
